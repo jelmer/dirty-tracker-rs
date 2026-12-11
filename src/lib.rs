@@ -309,6 +309,21 @@ mod tests {
         assert_eq!(paths, expected_paths);
     }
 
+    /// Wait until `dir` is watched, by creating files in it until the tracker reports one.
+    fn wait_for_watch(tracker: &mut DirtyTracker, dir: &Path) {
+        // Handle the creation of `dir` before the first probe exists.
+        let _ = tracker.state();
+        for i in 0..1000 {
+            let probe = dir.join(format!("probe{}", i));
+            File::create(&probe).unwrap();
+            if tracker.paths().unwrap().contains(&probe) {
+                std::fs::remove_file(&probe).unwrap();
+                return;
+            }
+        }
+        panic!("{} is not watched", dir.display());
+    }
+
     #[test]
     fn test_no_changes() {
         let dir = tempdir().unwrap();
@@ -498,6 +513,7 @@ mod tests {
             State::Dirty,
         );
         assert_eq!(tracker.paths(), Some(&maplit::hashset![subdir.clone()]));
+        wait_for_watch(&mut tracker, &subdir);
 
         let file = subdir.join("file");
         std::fs::write(&file, b"hello").unwrap();
@@ -619,14 +635,13 @@ mod tests {
 
         // Build a 5-deep directory structure, then mark clean so that
         // the subsequent file writes are the only events we assert on.
-        // Drain events after each mkdir so the recursive watcher attaches
-        // watches to each new subdirectory before its child is created
-        // (inotify on Linux doesn't auto-recurse).
+        // Wait after each mkdir until the new subdirectory is watched
+        // before its child is created.
         let mut current_path = dir.path().to_path_buf();
         for i in 0..5 {
             current_path.push(format!("level_{}", i));
             std::fs::create_dir(&current_path).unwrap();
-            let _ = tracker.state();
+            wait_for_watch(&mut tracker, &current_path);
         }
         tracker.mark_clean();
 

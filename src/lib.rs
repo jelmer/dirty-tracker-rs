@@ -183,7 +183,27 @@ impl DirtyTracker {
                 paths,
                 ..
             } => {
-                for path in paths {
+                let mut pending = paths;
+                while let Some(path) = pending.pop() {
+                    // Entries made in a new directory before its watch was
+                    // added produce no events of their own.
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(m) if m.is_dir() => match std::fs::read_dir(&path) {
+                            Ok(entries) => {
+                                for entry in entries {
+                                    match entry {
+                                        Ok(entry) => pending.push(entry.path()),
+                                        Err(_) => self.need_rescan = true,
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => self.need_rescan = true,
+                        },
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => self.need_rescan = true,
+                    }
                     // Insert into paths first to take ownership, then clone for created set
                     self.paths.insert(path.clone());
                     self.created.insert(path);
@@ -512,6 +532,34 @@ mod tests {
             Some(&maplit::hashset![subdir.clone(), file.clone()])
         );
         assert_eq!(tracker.state(), State::Dirty);
+    }
+
+    #[test]
+    fn test_create_subdir_with_contents() {
+        let dir = tempdir().unwrap();
+
+        let mut tracker = DirtyTracker::new(dir.path()).unwrap();
+
+        let subdir = dir.path().join("subdir");
+        let file = subdir.join("file");
+        std::fs::create_dir(&subdir).unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+
+        let nested = subdir.join("nested");
+        let nested_file = nested.join("file");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(&nested_file, b"hello").unwrap();
+
+        wait_for(
+            &mut tracker,
+            &maplit::hashset![
+                subdir.clone(),
+                nested.clone(),
+                file.clone(),
+                nested_file.clone()
+            ],
+            State::Dirty,
+        );
     }
 
     #[test]

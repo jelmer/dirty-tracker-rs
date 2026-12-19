@@ -49,6 +49,7 @@ pub struct DirtyTracker {
     paths: HashSet<PathBuf>,
     created: HashSet<PathBuf>,
     need_rescan: bool,
+    scan_new_directories: bool,
     #[allow(dead_code)]
     watcher: RecommendedWatcher,
 }
@@ -105,8 +106,20 @@ impl DirtyTracker {
             paths: HashSet::new(),
             created: HashSet::new(),
             need_rescan: false,
+            scan_new_directories: false,
             watcher,
         })
+    }
+
+    /// Also report the entries already in a newly created directory.
+    ///
+    /// Entries made in a new directory before its watch is added produce
+    /// no events of their own, so by default only the directory is
+    /// reported. When this is enabled, a new directory is listed,
+    /// subdirectories included, and every entry in it is reported too.
+    /// For a large tree that can be a lot of work and many paths.
+    pub fn set_scan_new_directories(&mut self, scan: bool) {
+        self.scan_new_directories = scan;
     }
 
     /// Mark all files as clean.
@@ -183,7 +196,29 @@ impl DirtyTracker {
                 paths,
                 ..
             } => {
-                for path in paths {
+                let mut pending = paths;
+                while let Some(path) = pending.pop() {
+                    // Entries made in a new directory before its watch was
+                    // added produce no events of their own.
+                    if self.scan_new_directories {
+                        match std::fs::symlink_metadata(&path) {
+                            Ok(m) if m.is_dir() => match std::fs::read_dir(&path) {
+                                Ok(entries) => {
+                                    for entry in entries {
+                                        match entry {
+                                            Ok(entry) => pending.push(entry.path()),
+                                            Err(_) => self.need_rescan = true,
+                                        }
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(_) => self.need_rescan = true,
+                            },
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => self.need_rescan = true,
+                        }
+                    }
                     // Insert into paths first to take ownership, then clone for created set
                     self.paths.insert(path.clone());
                     self.created.insert(path);
@@ -512,6 +547,47 @@ mod tests {
             Some(&maplit::hashset![subdir.clone(), file.clone()])
         );
         assert_eq!(tracker.state(), State::Dirty);
+    }
+
+    #[test]
+    fn test_create_subdir_with_contents_not_scanned() {
+        let dir = tempdir().unwrap();
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        std::fs::write(subdir.join("file"), b"hello").unwrap();
+
+        let mut tracker = DirtyTracker::new(dir.path()).unwrap();
+        tracker.process_pending_event(
+            Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+                .add_path(subdir.clone()),
+        );
+        assert_eq!(tracker.paths, maplit::hashset![subdir]);
+    }
+
+    #[test]
+    fn test_create_subdir_with_contents() {
+        let dir = tempdir().unwrap();
+        let subdir = dir.path().join("subdir");
+        let nested = subdir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(subdir.join("file"), b"hello").unwrap();
+        std::fs::write(nested.join("file"), b"hello").unwrap();
+
+        let mut tracker = DirtyTracker::new(dir.path()).unwrap();
+        tracker.set_scan_new_directories(true);
+        tracker.process_pending_event(
+            Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+                .add_path(subdir.clone()),
+        );
+        assert_eq!(
+            tracker.paths,
+            maplit::hashset![
+                subdir.clone(),
+                nested.clone(),
+                subdir.join("file"),
+                nested.join("file")
+            ]
+        );
     }
 
     #[test]

@@ -173,6 +173,44 @@ impl DirtyTracker {
         }
     }
 
+    /// Record what is below a newly created directory.
+    ///
+    /// Anything written to it before the watcher got to watch it has no
+    /// events of its own.
+    fn add_created_contents(&mut self, path: &Path) {
+        let mut pending = vec![path.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            match dir.symlink_metadata() {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => continue,
+                // Removed again; that has an event of its own.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    self.need_rescan = true;
+                    continue;
+                }
+            }
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    self.need_rescan = true;
+                    continue;
+                }
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    self.need_rescan = true;
+                    continue;
+                };
+                let child = entry.path();
+                self.paths.insert(child.clone());
+                self.created.insert(child.clone());
+                pending.push(child);
+            }
+        }
+    }
+
     fn process_pending_event(&mut self, event: Event) {
         if event.need_rescan() {
             self.need_rescan = true;
@@ -184,6 +222,7 @@ impl DirtyTracker {
                 ..
             } => {
                 for path in paths {
+                    self.add_created_contents(&path);
                     // Insert into paths first to take ownership, then clone for created set
                     self.paths.insert(path.clone());
                     self.created.insert(path);
@@ -320,6 +359,29 @@ mod tests {
 
         assert_eq!(tracker.paths(), Some(&maplit::hashset![]));
         assert_eq!(tracker.state(), State::Clean);
+    }
+
+    #[test]
+    fn test_file_in_new_directory() {
+        let dir = tempdir().unwrap();
+        let mut tracker = DirtyTracker::new(dir.path()).unwrap();
+
+        // The file is written before the watcher gets to watch the new
+        // directory, so there is no event for it.
+        let subdir = dir.path().join("subdir");
+        let nested = subdir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("file"), b"hello").unwrap();
+
+        wait_for(
+            &mut tracker,
+            &maplit::hashset![subdir.clone(), nested.clone(), nested.join("file")],
+            State::Dirty,
+        );
+
+        // Removing what was created leaves the tree clean again.
+        std::fs::remove_dir_all(&subdir).unwrap();
+        wait_for(&mut tracker, &maplit::hashset![], State::Clean);
     }
 
     #[test]

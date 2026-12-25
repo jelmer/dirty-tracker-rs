@@ -677,19 +677,16 @@ mod tests {
     #[test]
     fn test_nested_directory_changes() {
         let dir = tempdir().unwrap();
-        let mut tracker = DirtyTracker::new(dir.path()).unwrap();
 
-        // Build a 5-deep directory structure, then mark clean so that
-        // the subsequent file writes are the only events we assert on.
-        // Drain events after each mkdir so the recursive watcher attaches
-        // watches to each new subdirectory before its child is created
-        // (inotify on Linux doesn't auto-recurse).
+        // Build a 5-deep directory structure before tracking starts, then
+        // mark clean so that the file writes below are the only events we
+        // assert on.
         let mut current_path = dir.path().to_path_buf();
         for i in 0..5 {
             current_path.push(format!("level_{}", i));
-            std::fs::create_dir(&current_path).unwrap();
-            let _ = tracker.state();
         }
+        std::fs::create_dir_all(&current_path).unwrap();
+        let mut tracker = DirtyTracker::new(dir.path()).unwrap();
         tracker.mark_clean();
 
         let file1 = dir.path().join("level_0").join("file1");
